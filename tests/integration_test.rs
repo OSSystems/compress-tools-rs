@@ -1135,6 +1135,80 @@ fn uncompress_archive_absolute_path() {
 }
 
 #[test]
+fn uncompress_archive_symlink_escape() {
+    // The archive has `link -> ../outside`, then `link/payload`.
+    let temp_dir = tempfile::TempDir::new().expect("Failed to create the tmp directory");
+    let outside = temp_dir.path().join("outside");
+    let dest = temp_dir.path().join("dest");
+    std::fs::create_dir(&outside).unwrap();
+
+    uncompress_archive(
+        &mut std::fs::File::open("tests/fixtures/symlink-escape.tar").unwrap(),
+        &dest,
+        Ownership::Ignore,
+    )
+    .unwrap_err();
+
+    assert!(!outside.join("payload").exists());
+}
+
+#[test]
+fn uncompress_archive_hardlink_through_symlink() {
+    // The archive has `link -> ../outside`, then the hardlink
+    // `alias -> link/secret`.
+    let temp_dir = tempfile::TempDir::new().expect("Failed to create the tmp directory");
+    let outside = temp_dir.path().join("outside");
+    let dest = temp_dir.path().join("dest");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("secret"), "secret").unwrap();
+
+    uncompress_archive(
+        &mut std::fs::File::open("tests/fixtures/hardlink-through-symlink.tar").unwrap(),
+        &dest,
+        Ownership::Ignore,
+    )
+    .unwrap_err();
+
+    assert!(!dest.join("alias").exists());
+}
+
+#[test]
+fn uncompress_archive_creates_missing_destination() {
+    let temp_dir = tempfile::TempDir::new().expect("Failed to create the tmp directory");
+    let dest = temp_dir.path().join("missing").join("dest");
+
+    uncompress_archive(
+        &mut std::fs::File::open("tests/fixtures/tree.tar").unwrap(),
+        &dest,
+        Ownership::Ignore,
+    )
+    .unwrap();
+
+    assert!(dest.join("tree/branch1/leaf").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn uncompress_archive_destination_through_symlink() {
+    // A symlink in `dest` itself is the caller's choice and must not be
+    // rejected (for example `/tmp` on macOS).
+    let temp_dir = tempfile::TempDir::new().expect("Failed to create the tmp directory");
+    let real = temp_dir.path().join("real");
+    let link = temp_dir.path().join("link");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    uncompress_archive(
+        &mut std::fs::File::open("tests/fixtures/tree.tar").unwrap(),
+        &link.join("sub").join(".."),
+        Ownership::Ignore,
+    )
+    .unwrap();
+
+    assert!(real.join("tree/branch1/leaf").exists());
+}
+
+#[test]
 fn decode_failure() {
     let source = std::fs::File::open("tests/fixtures/tree.tar").unwrap();
     let decode_fail = |_bytes: &[u8]| Err(Error::Io(std::io::Error::from(ErrorKind::BrokenPipe)));

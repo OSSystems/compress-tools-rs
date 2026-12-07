@@ -82,7 +82,7 @@ use std::{
     ffi::{CStr, CString},
     io::{self, Read, Write},
     os::raw::{c_int, c_void},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     slice,
 };
 
@@ -355,6 +355,7 @@ where
     R: Read + Seek,
 {
     let _utf8_guard = ffi::UTF8LocaleGuard::new();
+    let dest = &canonical_destination(dest)?;
     run_with_archive(
         ownership,
         source,
@@ -551,7 +552,9 @@ where
                 | ffi::ARCHIVE_EXTRACT_PERM
                 | ffi::ARCHIVE_EXTRACT_ACL
                 | ffi::ARCHIVE_EXTRACT_FFLAGS
-                | ffi::ARCHIVE_EXTRACT_XATTR;
+                | ffi::ARCHIVE_EXTRACT_XATTR
+                | ffi::ARCHIVE_EXTRACT_SECURE_SYMLINKS
+                | ffi::ARCHIVE_EXTRACT_SECURE_NODOTDOT;
 
             if let Ownership::Preserve = ownership {
                 writer_flags |= ffi::ARCHIVE_EXTRACT_OWNER;
@@ -662,24 +665,71 @@ where
     }
 }
 
+// The `ARCHIVE_EXTRACT_SECURE_*` checks also apply to the `dest` part of each
+// entry path. Without this, a valid destination such as `/tmp` on macOS (a
+// symlink to `/private/tmp`) is rejected.
+fn canonical_destination(dest: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(dest)?;
+    let dest = std::fs::canonicalize(dest)?;
+
+    #[cfg(windows)]
+    let dest = strip_verbatim_prefix(dest);
+
+    Ok(dest)
+}
+
+// libarchive must get the same path form as before canonicalization.
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    use std::path::Prefix;
+
+    let mut components = path.components();
+    let prefix = match components.next() {
+        Some(Component::Prefix(prefix)) => prefix,
+        _ => return path,
+    };
+    let base = match prefix.kind() {
+        Prefix::VerbatimDisk(disk) => PathBuf::from(format!("{}:", disk as char)),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut base = std::ffi::OsString::from(r"\\");
+            base.push(server);
+            base.push(r"\");
+            base.push(share);
+            PathBuf::from(base)
+        }
+        _ => return path,
+    };
+
+    let mut stripped = base;
+    stripped.push(components.as_path());
+    stripped
+}
+
 // This ensures we're not affected by the zip-slip vulnerability. In summary, it
 // uses relative destination paths to unpack files in unexpected places. This
 // also handles absolute paths, where the leading '/' will be stripped, matching
 // behaviour from gnu tar and bsdtar.
 //
+// Other root or prefix components (for example `C:`, `C:\` or `\\server\share`
+// on Windows) are rejected: `Path::join` would discard `dest` for them.
+//
 // More details can be found at: http://snyk.io/research/zip-slip-vulnerability
 fn sanitize_destination_path(dest: &Path) -> Result<&Path> {
     let dest = dest.strip_prefix("/").unwrap_or(dest);
 
-    dest.components()
-        .find(|c| c == &Component::ParentDir)
-        .map_or(Ok(dest), |_| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "cannot use relative destination directory",
-            )
-            .into())
-        })
+    for component in dest.components() {
+        let reason = match component {
+            Component::ParentDir => "cannot use relative destination directory",
+            Component::Prefix(_) | Component::RootDir => {
+                "cannot use absolute destination directory"
+            }
+            Component::CurDir | Component::Normal(_) => continue,
+        };
+
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, reason).into());
+    }
+
+    Ok(dest)
 }
 
 fn libarchive_copy_data(
@@ -827,6 +877,32 @@ unsafe extern "C" fn libarchive_read_callback(
             ffi::archive_set_error(archive, e.raw_os_error().unwrap_or(0), description.as_ptr());
 
             -1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_destination_path_strips_leading_slash() {
+        assert_eq!(
+            sanitize_destination_path(Path::new("/a/b")).unwrap(),
+            Path::new("a/b")
+        );
+    }
+
+    #[test]
+    fn sanitize_destination_path_rejects_parent_dir() {
+        sanitize_destination_path(Path::new("a/../../b")).unwrap_err();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sanitize_destination_path_rejects_windows_roots() {
+        for path in [r"C:\a", r"C:a", r"\\server\share\a", r"\\?\C:\a"] {
+            sanitize_destination_path(Path::new(path)).unwrap_err();
         }
     }
 }
