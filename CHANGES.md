@@ -4,6 +4,8 @@
 
 ## [Unreleased] - ReleaseDate
 
+## [0.16.2] - 2026-12-07
+
 * security: `uncompress_archive*` no longer writes outside `dest` through a
   symlink entry of the archive (for example `link -> ../outside`, then
   `link/file`), and no longer creates hardlinks to files outside `dest` in
