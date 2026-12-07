@@ -9,7 +9,10 @@
   `link/file`), and no longer creates hardlinks to files outside `dest` in
   the same way. Extraction now sets `ARCHIVE_EXTRACT_SECURE_SYMLINKS` and
   `ARCHIVE_EXTRACT_SECURE_NODOTDOT`, and rejects entry names with a root or
-  drive prefix (such as `C:\` on Windows). `dest` is now created when it does
+  drive prefix (such as `C:\` on Windows). It also rejects an entry when an
+  existing parent directory in its path (or any component of a hardlink
+  target) is a symlink, because libarchive's own check does not stop a
+  hardlink through a symlink on Windows. `dest` is now created when it does
   not exist. Reported by Muxammadqodir Maxmudov (@mrxmaxmudov)
 * build: link `bcrypt` on MSVC targets, as libarchive 3.8.8 calls
   `BCryptGenRandom` and static builds (`x64-windows-static`) failed to link

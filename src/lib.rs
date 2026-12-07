@@ -368,27 +368,19 @@ where
 
                 let _utf8_guard = ffi::WindowsUTF8LocaleGuard::new();
                 let cstr = libarchive_entry_pathname(entry)?;
-                let target_path = CString::new(
-                    dest.join(sanitize_destination_path(Path::new(&decode(
-                        cstr.to_bytes(),
-                    )?))?)
-                    .to_str()
-                    .unwrap(),
-                )
-                .unwrap();
+                let decoded = decode(cstr.to_bytes())?;
+                let entry_path = sanitize_destination_path(Path::new(&decoded))?;
+                reject_symlink_components(dest, entry_path, false)?;
+                let target_path = CString::new(dest.join(entry_path).to_str().unwrap()).unwrap();
 
                 ffi::archive_entry_set_pathname(entry, target_path.as_ptr());
 
                 let link_name = ffi::archive_entry_hardlink(entry);
                 if !link_name.is_null() {
-                    let target_path = CString::new(
-                        dest.join(sanitize_destination_path(Path::new(&decode(
-                            CStr::from_ptr(link_name).to_bytes(),
-                        )?))?)
-                        .to_str()
-                        .unwrap(),
-                    )
-                    .unwrap();
+                    let decoded = decode(CStr::from_ptr(link_name).to_bytes())?;
+                    let link_path = sanitize_destination_path(Path::new(&decoded))?;
+                    reject_symlink_components(dest, link_path, true)?;
+                    let target_path = CString::new(dest.join(link_path).to_str().unwrap()).unwrap();
 
                     ffi::archive_entry_set_hardlink(entry, target_path.as_ptr());
                 }
@@ -730,6 +722,40 @@ fn sanitize_destination_path(dest: &Path) -> Result<&Path> {
     }
 
     Ok(dest)
+}
+
+// `ARCHIVE_EXTRACT_SECURE_SYMLINKS` does not stop a hardlink through a
+// symlink on Windows: CI showed `link -> ../outside`, then a hardlink to
+// `link/secret`, linked to the file outside `dest`. Thus do the check here
+// for all platforms.
+//
+// A symlink as the last component of an entry is replaced by libarchive, so
+// it is checked only for hardlink targets.
+fn reject_symlink_components(dest: &Path, entry: &Path, include_last: bool) -> Result<()> {
+    let mut path = dest.to_path_buf();
+    let mut components = entry.components().peekable();
+
+    while let Some(component) = components.next() {
+        path.push(component);
+        if components.peek().is_none() && !include_last {
+            break;
+        }
+
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("cannot extract through symlink {}", path.display()),
+                )
+                .into());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    Ok(())
 }
 
 fn libarchive_copy_data(
